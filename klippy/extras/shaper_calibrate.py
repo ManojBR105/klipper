@@ -3,8 +3,9 @@
 # Copyright (C) 2020-2024  Dmitry Butyugin <dmbutyugin@google.com>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import collections, importlib, logging, math, multiprocessing, traceback
+import collections, importlib, math, multiprocessing, traceback
 shaper_defs = importlib.import_module('.shaper_defs', 'extras')
+np = importlib.import_module('numpy')
 
 MIN_FREQ = 5.
 MAX_FREQ = 200.
@@ -35,7 +36,7 @@ class CalibrationData:
     def add_data(self, other):
         self.data_sets.extend(other.get_datasets())
     def set_numpy(self, numpy):
-        self.numpy = numpy
+        pass
     def normalize_to_frequencies(self):
         if not self._normalized:
             for psd in self._psd_list:
@@ -45,7 +46,7 @@ class CalibrationData:
                 psd /= self.freq_bins + .1
                 # Remove low-frequency noise
                 low_freqs = self.freq_bins < 2. * MIN_FREQ
-                psd[low_freqs] *= self.numpy.exp(
+                psd[low_freqs] *= np.exp(
                         -(2. * MIN_FREQ / (
                             self.freq_bins[low_freqs] + .1))**2 + 1.)
             self._normalized = True
@@ -66,37 +67,27 @@ class ShaperCalibrate:
     def __init__(self, printer):
         self.printer = printer
         self.error = printer.command_error if printer else Exception
+
+    @staticmethod
+    def _bg_calc_wrapper(func, args, child_conn):
         try:
-            self.numpy = importlib.import_module('numpy')
-        except ImportError:
-            raise self.error(
-                    "Failed to import `numpy` module, make sure it was "
-                    "installed via `~/klippy-env/bin/pip install` (refer to "
-                    "docs/Measuring_Resonances.md for more details).")
+            res = func(*args)
+            child_conn.send((True, res))
+        except Exception:
+            child_conn.send((False, traceback.format_exc()))
+        finally:
+            child_conn.close()
 
     def background_process_exec(self, method, args):
         if self.printer is None:
             return method(*args)
-        import queuelogger
+        
         parent_conn, child_conn = multiprocessing.Pipe()
-        def wrapper():
-            queuelogger.clear_bg_logging()
-            try:
-                res = method(*args)
-            except:
-                child_conn.send((True, traceback.format_exc()))
-                child_conn.close()
-                return
-            if isinstance(res, list):
-                child_conn.send((True, None))
-                for el in res:
-                    child_conn.send((False, el))
-                child_conn.send((True, None))
-            else:
-                child_conn.send((False, res))
-            child_conn.close()
+        
         # Start a process to perform the calculation
-        calc_proc = multiprocessing.Process(target=wrapper)
+        calc_proc = multiprocessing.Process(
+            target=ShaperCalibrate._bg_calc_wrapper, args=(method, args, child_conn)
+        )
         calc_proc.daemon = True
         calc_proc.start()
         # Wait for the process to finish
@@ -109,42 +100,34 @@ class ShaperCalibrate:
                 gcode.respond_info("Wait for calculations..", log=False)
             eventtime = reactor.pause(eventtime + .1)
         # Return results
-        status, recv = parent_conn.recv()
-        if recv is None:
-            res = []
-            while True:
-                status, recv = parent_conn.recv()
-                if status:
-                    break
-                res.append(recv)
-        else:
-            res = recv
-        if status and recv is not None:
-            raise self.error("Error in remote calculation: %s" % (recv,))
+        success, res = parent_conn.recv()
         calc_proc.join()
         parent_conn.close()
+        if not success:
+            raise self.error("Error in remote calculation: %s" % (res,))
         return res
 
-    def _split_into_windows(self, x, window_size, overlap):
+    @staticmethod
+    def _split_into_windows(x, window_size, overlap):
         # Memory-efficient algorithm to split an input 'x' into a series
         # of overlapping windows
         step_between_windows = window_size - overlap
         n_windows = (x.shape[-1] - overlap) // step_between_windows
         shape = (window_size, n_windows)
         strides = (x.strides[-1], step_between_windows * x.strides[-1])
-        return self.numpy.lib.stride_tricks.as_strided(
+        return np.lib.stride_tricks.as_strided(
                 x, shape=shape, strides=strides, writeable=False)
 
-    def _psd(self, x, fs, nfft):
+    @staticmethod
+    def _psd(x, fs, nfft):
         # Calculate power spectral density (PSD) using Welch's algorithm
-        np = self.numpy
         window = np.kaiser(nfft, 6.)
         # Compensation for windowing loss
         scale = 1.0 / (window**2).sum()
 
         # Split into overlapping windows of size nfft
         overlap = nfft // 2
-        x = self._split_into_windows(x, nfft, overlap)
+        x = ShaperCalibrate._split_into_windows(x, nfft, overlap)
 
         # First detrend, then apply windowing function
         x = window[:, None] * (x - np.mean(x, axis=0))
@@ -165,45 +148,38 @@ class ShaperCalibrate:
         freqs = np.fft.rfftfreq(nfft, 1. / fs)
         return freqs, psd
 
-    def calc_freq_response(self, name, raw_values):
-        np = self.numpy
-        if raw_values is None:
-            return None
-        if isinstance(raw_values, np.ndarray):
-            data = raw_values
-        else:
-            samples = raw_values.get_samples()
+    @staticmethod
+    def calc_freq_response(name, data):
+            N = data.shape[0]
+            T = data[-1,0] - data[0,0]
+            SAMPLING_FREQ = N / T
+            # Round up to the nearest power of 2 for faster FFT
+            M = 1 << int(SAMPLING_FREQ * WINDOW_T_SEC - 1).bit_length()
+            if N <= M:
+                return None
+
+            # Calculate PSD (power spectral density) of vibrations per
+            # frequency bins (the same bins for X, Y, and Z)
+            fx, px = ShaperCalibrate._psd(data[:,1], SAMPLING_FREQ, M)
+            _, py = ShaperCalibrate._psd(data[:,2], SAMPLING_FREQ, M)
+            _, pz = ShaperCalibrate._psd(data[:,3], SAMPLING_FREQ, M)
+            return CalibrationData(name, fx, px+py+pz, px, py, pz)
+
+    def process_accelerometer_data(self, name, data):
+        if not isinstance(data, np.ndarray) and data is not None:
+            samples = data.get_samples()
             if not samples:
                 return None
             data = np.array(samples)
-
-        N = data.shape[0]
-        T = data[-1,0] - data[0,0]
-        SAMPLING_FREQ = N / T
-        # Round up to the nearest power of 2 for faster FFT
-        M = 1 << int(SAMPLING_FREQ * WINDOW_T_SEC - 1).bit_length()
-        if N <= M:
-            return None
-
-        # Calculate PSD (power spectral density) of vibrations per
-        # frequency bins (the same bins for X, Y, and Z)
-        fx, px = self._psd(data[:,1], SAMPLING_FREQ, M)
-        fy, py = self._psd(data[:,2], SAMPLING_FREQ, M)
-        fz, pz = self._psd(data[:,3], SAMPLING_FREQ, M)
-        return CalibrationData(name, fx, px+py+pz, px, py, pz)
-
-    def process_accelerometer_data(self, name, data):
         calibration_data = self.background_process_exec(
-                self.calc_freq_response, (name, data))
+                ShaperCalibrate.calc_freq_response, (name, data))
         if calibration_data is None:
             raise self.error(
                     "Internal error processing accelerometer data %s" % (data,))
-        calibration_data.set_numpy(self.numpy)
         return calibration_data
 
-    def _estimate_shaper(self, shaper, test_damping_ratio, test_freqs):
-        np = self.numpy
-
+    @staticmethod
+    def _estimate_shaper(shaper, test_damping_ratio, test_freqs):
         A, T = np.array(shaper[0]), np.array(shaper[1])
         inv_D = 1. / A.sum()
 
@@ -215,19 +191,21 @@ class ShaperCalibrate:
         C = W * np.cos(np.outer(omega_d, T))
         return np.sqrt(S.sum(axis=1)**2 + C.sum(axis=1)**2) * inv_D
 
-    def _estimate_remaining_vibrations(self, shaper, test_damping_ratio,
+    @staticmethod
+    def _estimate_remaining_vibrations(shaper, test_damping_ratio,
                                        freq_bins, psd):
-        vals = self._estimate_shaper(shaper, test_damping_ratio, freq_bins)
+        vals = ShaperCalibrate._estimate_shaper(shaper, test_damping_ratio, freq_bins)
         # The input shaper can only reduce the amplitude of vibrations by
         # SHAPER_VIBRATION_REDUCTION times, so all vibrations below that
         # threshold can be igonred
         vibr_threshold = psd.max() / shaper_defs.SHAPER_VIBRATION_REDUCTION
-        remaining_vibrations = self.numpy.maximum(
+        remaining_vibrations = np.maximum(
                 vals * psd - vibr_threshold, 0).sum()
-        all_vibrations = self.numpy.maximum(psd - vibr_threshold, 0).sum()
+        all_vibrations = np.maximum(psd - vibr_threshold, 0).sum()
         return (remaining_vibrations / all_vibrations, vals)
 
-    def _get_shaper_smoothing(self, shaper, accel=5000, scv=5.):
+    @staticmethod
+    def _get_shaper_smoothing(shaper, accel=5000, scv=5.):
         half_accel = accel * .5
 
         A, T = shaper
@@ -247,11 +225,10 @@ class ShaperCalibrate:
         offset_180 *= inv_D
         return max(offset_90, offset_180)
 
-    def fit_shaper(self, shaper_name, calibration_data, shaper_freqs,
+    @staticmethod
+    def fit_shaper(shaper_name, calibration_data, shaper_freqs,
                    damping_ratio, scv, max_smoothing, max_vibrations,
                    test_damping_ratios, max_freq):
-        np = self.numpy
-
         damping_ratio = damping_ratio or shaper_defs.DEFAULT_DAMPING_RATIO
         test_damping_ratios = test_damping_ratios or TEST_DAMPING_RATIOS
 
@@ -278,10 +255,10 @@ class ShaperCalibrate:
             shaper_vibrations = 0.
             shaper = shaper_defs.init_shaper(shaper_name, test_freq,
                                              damping_ratio)
-            shaper_smoothing = self._get_shaper_smoothing(shaper, scv=scv)
+            shaper_smoothing = ShaperCalibrate._get_shaper_smoothing(shaper, scv=scv)
             if max_smoothing and shaper_smoothing > max_smoothing and best_res:
                 return [best_res] + results
-            max_accel = self.find_shaper_max_accel(shaper, scv)
+            max_accel = ShaperCalibrate.find_shaper_max_accel(shaper, scv)
             all_shaper_vals = []
 
             for data in calibration_data.get_datasets():
@@ -293,7 +270,7 @@ class ShaperCalibrate:
                 # Exact damping ratio of the printer is unknown, pessimizing
                 # remaining vibrations over possible damping values
                 for dr in test_damping_ratios:
-                    vibrations, vals = self._estimate_remaining_vibrations(
+                    vibrations, vals = ShaperCalibrate._estimate_remaining_vibrations(
                             shaper, dr, freq_bins, psd)
                     shaper_vals = np.maximum(shaper_vals, vals)
                     if vibrations > shaper_vibrations:
@@ -330,7 +307,8 @@ class ShaperCalibrate:
                 selected = res
         return [selected] + results
 
-    def _bisect(self, func):
+    @staticmethod
+    def _bisect(func):
         left = right = 1.
         if not func(1e-9):
             return 0.
@@ -348,11 +326,12 @@ class ShaperCalibrate:
                 right = middle
         return left
 
-    def find_shaper_max_accel(self, shaper, scv):
+    @staticmethod
+    def find_shaper_max_accel(shaper, scv):
         # Just some empirically chosen value which produces good projections
         # for max_accel without much smoothing
         TARGET_SMOOTHING = 0.12
-        max_accel = self._bisect(lambda test_accel: self._get_shaper_smoothing(
+        max_accel = ShaperCalibrate._bisect(lambda test_accel: ShaperCalibrate._get_shaper_smoothing(
             shaper, test_accel, scv) <= TARGET_SMOOTHING)
         return max_accel
 
@@ -377,7 +356,7 @@ class ShaperCalibrate:
                     logger("Cannot initialize shaper %s: %s" % (shaper_name,
                                                                 str(e)))
                     continue
-            fit_results = self.background_process_exec(self.fit_shaper, (
+            fit_results = self.background_process_exec(ShaperCalibrate.fit_shaper, (
                 shaper_name, calibration_data, shaper_freqs, damping_ratio,
                 scv, max_smoothing, max_vibrations, test_damping_ratios,
                 max_freq))
@@ -445,7 +424,6 @@ class ShaperCalibrate:
     def save_calibration_data(self, output, calibration_data, shapers=None,
                               max_freq=None):
         try:
-            np = calibration_data.numpy
             datasets = calibration_data.get_datasets()
             max_freq = max_freq or MAX_FREQ
             if len(datasets) > 1:
